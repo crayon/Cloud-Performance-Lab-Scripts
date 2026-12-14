@@ -59,7 +59,7 @@
 .NOTES
     Author: Crayon Group
     Date: November 2026
-    Version: 2.5 (retries without dropping metrics, MetricGaps column, flat memory, partial CSV)
+    Version: 2.6 (P95MemoryUsedGiB column)
     Runs on: Windows, macOS, Linux with PowerShell 7+
     Modules: Az.Accounts, Az.Compute, Az.Monitor (auto-installed for the current user if missing)
 #>
@@ -190,7 +190,7 @@ $endTime = Get-Date
 $startTime = $endTime.AddDays(-$DaysBack)
 
 Write-Host "=====================================" -ForegroundColor Cyan
-Write-Host "VM Metrics Collection Script (CSV) v2.5" -ForegroundColor Cyan
+Write-Host "VM Metrics Collection Script (CSV) v2.6" -ForegroundColor Cyan
 Write-Host "=====================================" -ForegroundColor Cyan
 Write-Host "Date Range: $($startTime.ToString('yyyy-MM-dd')) to $($endTime.ToString('yyyy-MM-dd'))" -ForegroundColor Yellow
 Write-Host "Days Back: $DaysBack days" -ForegroundColor Yellow
@@ -390,7 +390,7 @@ function Get-MetricSeries {
 function Get-SeriesStat {
     param(
         [hashtable[]]$Series,
-        [ValidateSet('Max', 'Min', 'Average', 'P95')]
+        [ValidateSet('Max', 'Min', 'Average', 'P95', 'P5')]
         [string]$Stat
     )
 
@@ -409,6 +409,12 @@ function Get-SeriesStat {
         'P95'     {
             $sorted = $values | Sort-Object
             $index = [math]::Ceiling(0.95 * $sorted.Count) - 1
+            return $sorted[[math]::Max(0, $index)]
+        }
+        # The mirror of P95, so that total minus P5 of a free-capacity series is exactly the P95 of use
+        'P5'      {
+            $sorted = $values | Sort-Object
+            $index = $sorted.Count - [math]::Ceiling(0.95 * $sorted.Count)
             return $sorted[[math]::Max(0, $index)]
         }
     }
@@ -527,6 +533,7 @@ function Get-VMMetricSummary {
         MetricDays        = if ($cpuAvg["Percentage CPU"]) { [math]::Round($cpuAvg["Percentage CPU"].Count * 5 / 1440, 1) } else { $null }
         MinAvailableBytes = Get-SeriesStat -Series $memMin["Available Memory Bytes"] -Stat Min
         AvgAvailableBytes = Get-SeriesStat -Series $memAvg["Available Memory Bytes"] -Stat Average
+        P5AvailableBytes  = Get-SeriesStat -Series $memAvg["Available Memory Bytes"] -Stat P5
         # In and out are summed per interval so both peaks come from the same moment
         NetPeakBytes      = Get-SeriesStat -Series @($net["Network In Total"], $net["Network Out Total"]) -Stat Max
         NetOutPeakBytes   = Get-SeriesStat -Series $net["Network Out Total"] -Stat Max
@@ -611,7 +618,7 @@ if ($ResumeFrom) {
     try {
         $resumePath = (Resolve-Path -LiteralPath $ResumeFrom -ErrorAction Stop).Path
         $resumeRows = @(Import-Csv -LiteralPath $resumePath -ErrorAction Stop)
-        $missingColumns = @('SubscriptionId', 'ResourceGroup', 'VMName', 'MetricGaps' | Where-Object { $resumeRows.Count -gt 0 -and $_ -notin $resumeRows[0].PSObject.Properties.Name })
+        $missingColumns = @('SubscriptionId', 'ResourceGroup', 'VMName', 'MetricGaps', 'P95MemoryUsedGiB' | Where-Object { $resumeRows.Count -gt 0 -and $_ -notin $resumeRows[0].PSObject.Properties.Name })
         if ($missingColumns.Count -gt 0) { throw "it has no $($missingColumns -join ', ') column, so it is not a VM_Metrics file written by this version of the script" }
 
         # With -IncludeAvailability a VM is only skipped when its availability row was saved as well
@@ -1007,6 +1014,7 @@ foreach ($subscription in $subscriptions) {
 
                     # Utilisation detail
                     P95CPUPercent             = $null
+                    P95MemoryUsedGiB          = $null
                     MetricDays                = $null
                     MaxNetworkOutMbps         = $null
                     MaxDiskIOPS               = $null
@@ -1125,10 +1133,12 @@ foreach ($subscription in $subscriptions) {
                     $vmMetrics.TotalAllocatedMemoryGiB = [math]::Round($TotalAllocatedMemoryGiB, 2)
                 }
 
-                # Max used = total - minimum available; average used = total - average available.
+                # Max used = total - minimum available; average used = total - average available;
+                # P95 used = total - 5th percentile of the 5-minute available averages.
                 # Clamped to 0..allocated, which the upload requires.
                 $minAvailableBytes = $summary.MinAvailableBytes
                 $avgAvailableBytes = $summary.AvgAvailableBytes
+                $p5AvailableBytes = $summary.P5AvailableBytes
 
                 if ($null -ne $TotalAllocatedMemoryGiB) {
                     $allocated = $vmMetrics.TotalAllocatedMemoryGiB
@@ -1138,6 +1148,10 @@ foreach ($subscription in $subscriptions) {
                     if ($null -ne $avgAvailableBytes) {
                         $avgUsed = Limit-Value ($TotalAllocatedMemoryGiB - $avgAvailableBytes / 1GB) -Max $allocated -Digits 3
                         $vmMetrics.AvgMemoryUsedGiB = if ($null -ne $vmMetrics.MaxMemoryUsedGiB) { [math]::Min($avgUsed, $vmMetrics.MaxMemoryUsedGiB) } else { $avgUsed }
+                    }
+                    if ($null -ne $p5AvailableBytes) {
+                        $p95Used = Limit-Value ($TotalAllocatedMemoryGiB - $p5AvailableBytes / 1GB) -Max $allocated -Digits 3
+                        $vmMetrics.P95MemoryUsedGiB = if ($null -ne $vmMetrics.MaxMemoryUsedGiB) { [math]::Min($p95Used, $vmMetrics.MaxMemoryUsedGiB) } else { $p95Used }
                     }
                 }
 
