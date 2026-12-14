@@ -82,7 +82,8 @@ VMs with a complete row in that file are not fetched again and their rows are ca
 output; VMs whose row has `MetricGaps`, and VMs not in the file, are fetched. The same works with a
 finished `VM_Metrics_….csv`, to fetch only the VMs that had gaps. Carried rows keep their own
 `CollectionStartDate` / `CollectionEndDate`, so one file can then hold rows from two collection
-windows. Resume only from a file written by the same version of the script.
+windows. Resume only from a file written by the same version of the script: a file from v2.5 or
+earlier has no `P95MemoryUsedGiB` column and is refused.
 
 > **Transcript may contain sensitive details.** The `.log` is a verbatim transcript of the
 > console session, so beyond the data in the CSVs it can capture the signed-in account
@@ -120,6 +121,7 @@ Every field below is written to the CSVs in plain text.
 | `MaxIOPSPercent` | Peak OS disk IOPS consumed as a percentage of the cap (capped at 100) |
 | `CollectionPeriodDays`, `CollectionStartDate`, `CollectionEndDate` | The look-back window used for the run |
 | `P95CPUPercent` | 95th percentile of 5-minute CPU averages; less sensitive to one-off spikes than the peak |
+| `P95MemoryUsedGiB` | 95th percentile of memory used, from the 5-minute `Available Memory Bytes` averages; never above `MaxMemoryUsedGiB` (requires Azure Monitor Agent) |
 | `MetricDays` | Days actually covered by CPU data; lower than `CollectionPeriodDays` for VMs created or stopped during the window |
 | `MaxNetworkOutMbps` | Peak outbound throughput, averaged over 5 minutes (Azure network limits per size apply to outbound) |
 | `MaxDiskIOPS`, `MaxDiskMBps` | Peak read + write IOPS and MB/s across all disks, averaged over 5 minutes |
@@ -224,7 +226,10 @@ pwsh -File ./metrics_availability_assessment.ps1 -SubscriptionIds <sub-guid>
 ```
 
 **Why does `MaxMemoryUsedGiB` say nothing for some VMs?**
-That column relies on the `Available Memory Bytes` guest metric, which only emits when the **Azure Monitor Agent** (or legacy diagnostics extension) is installed on the VM. CPU, network, and host-disk metrics don't need an agent.
+That column, like `AvgMemoryUsedGiB` and `P95MemoryUsedGiB`, relies on the `Available Memory Bytes` guest metric, which only emits when the **Azure Monitor Agent** (or legacy diagnostics extension) is installed on the VM. CPU, network, and host-disk metrics don't need an agent.
+
+**What changes in Cloud Performance Lab with `P95MemoryUsedGiB` (v2.6)?**
+An upload that carries the column lets the Batch Optimizer size memory on P95 against a target utilisation (70% by default) instead of on the peak. Memory is rarely spiky, so P95 is close to the peak and the 70% target adds about 43%: expect lower savings on memory-bound VMs than with a v2.5 file. The memory target, or sizing memory on the peak, can be set per batch.
 
 **Why is `AvailabilityPercent` blank?**
 The preview `VmAvailabilityMetric` isn't published in every region or for every VM SKU. The script falls back to an Activity Log estimate; if that also returns nothing, the column stays empty.
